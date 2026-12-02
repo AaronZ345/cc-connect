@@ -5857,9 +5857,29 @@ func (e *Engine) runUnsolicitedReader(ctx context.Context, cancel context.Cancel
 				e.relayModelSwitch(p, replyCtx, sessionKey, event.ModelSwitch)
 
 			case EventResult:
+				// Prefer the full accumulated text over event.Content, which only
+				// contains the last assistant segment. Unlike the foreground reader
+				// this path never streams mid-turn text, so preferring textParts
+				// cannot double-deliver. Without this, text the agent wrote earlier
+				// in the turn is silently dropped on unsolicited turns whenever the
+				// turn ends with any final text (e.g. a NO_REPLY marker), because
+				// event.Content is just that last segment.
+				//
+				// Drop segments that are exactly the bare NO_REPLY marker before
+				// joining: a marker-only final segment would otherwise fuse with
+				// the preceding text (Join adds no separator) and defeat
+				// silentReplyTrailingRe's boundary match, relaying the literal
+				// marker to the platform.
+				deliverParts := make([]string, 0, len(textParts))
+				for _, part := range textParts {
+					if isSilentReply(part) {
+						continue
+					}
+					deliverParts = append(deliverParts, part)
+				}
 				fullResponse := event.Content
-				if fullResponse == "" && len(textParts) > 0 {
-					fullResponse = strings.Join(textParts, "")
+				if len(deliverParts) > 0 {
+					fullResponse = strings.Join(deliverParts, "")
 				}
 
 				// Background turns must honor NO_REPLY too: a bare marker
@@ -6070,6 +6090,7 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 
 	var textParts []string
 	var segmentStart int            // index into textParts: text before this has been sent/displayed
+	var silentBoundary int          // index into textParts marking latest hidden tool/thinking boundary
 	var pendingSilentSegment string // hold a possible final marker until the next event
 	silentHold := false             // true while accumulated segment text could still resolve to a bare NO_REPLY marker
 	toolCount := 0
@@ -6330,6 +6351,7 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 			// final aggregation cannot concatenate the invalid draft.
 			textParts = nil
 			segmentStart = 0
+			silentBoundary = 0
 			silentHold = false
 			partialText = ""
 			cardAnswerText.Reset()
@@ -6343,6 +6365,7 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 			if hasRichCard {
 				// When thinking messages are suppressed, skip card creation.
 				if !e.display.ThinkingMessages {
+					silentBoundary = len(textParts)
 					break
 				}
 				if thinking := strings.TrimSpace(truncateIf(event.Content, e.display.ThinkingMaxLen)); thinking != "" {
@@ -6375,6 +6398,7 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 			//   quiet:   append separator to keep all text in one card
 			//   compact: freeze+detach to split text into separate cards
 			if !e.display.ThinkingMessages && len(textParts) > segmentStart {
+				silentBoundary = len(textParts)
 				if e.display.Mode == "quiet" {
 					if sp.canPreview() && sp.appendSeparator("\n\n") {
 						textParts = append(textParts, "\n\n")
@@ -6435,6 +6459,7 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 			if hasRichCard {
 				// When tool messages are suppressed, skip card updates on tool events.
 				if !e.display.ToolMessages {
+					silentBoundary = len(textParts)
 					break
 				}
 				toolSteps = appendToolStep(toolSteps, event.ToolName, truncateIf(formatToolInput(event.ToolName, event.ToolInput), e.display.ToolMaxLen))
@@ -6460,6 +6485,7 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 			//   quiet:   append separator to keep all text in one card
 			//   compact: freeze+detach to split text into separate cards
 			if !e.display.ToolMessages && len(textParts) > segmentStart {
+				silentBoundary = len(textParts)
 				if e.display.Mode == "quiet" {
 					if sp.canPreview() && sp.appendSeparator("\n\n") {
 						textParts = append(textParts, "\n\n")
@@ -7085,7 +7111,7 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 
 			isSilent := isSilentReply(baseResponse)
 			if !isSilent {
-				if stripped, ok := stripTrailingSilent(baseResponse); ok {
+				if stripped, ok := stripTrailingSilentWithBoundary(baseResponse, textParts, silentBoundary, e.display.HideAgentFooter); ok {
 					if strings.TrimSpace(stripped) == "" {
 						isSilent = true
 					} else {
@@ -7095,17 +7121,9 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 				}
 			}
 
-			if !isSilent {
-				if deliveryLabel != "" {
-					baseResponse = deliveryLabel + "\n" + baseResponse
-					cleanResponse = deliveryLabel + "\n" + cleanResponse
-				}
-				e.hooks.Emit(HookEvent{
-					Event:      HookEventMessageSent,
-					SessionKey: sessionKey,
-					Platform:   p.Name(),
-					Content:    baseResponse,
-				})
+			if !isSilent && deliveryLabel != "" {
+				baseResponse = deliveryLabel + "\n" + baseResponse
+				cleanResponse = deliveryLabel + "\n" + cleanResponse
 			}
 
 			// statusFooter holds the structured CCD-style footer separately so
@@ -7351,6 +7369,15 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 
 			if elapsed := time.Since(replyStart); elapsed >= slowPlatformSend {
 				slog.Warn("slow final reply send", "platform", p.Name(), "elapsed", elapsed, "response_len", len(fullResponse))
+			}
+
+			if !isSilent {
+				e.hooks.Emit(HookEvent{
+					Event:      HookEventMessageSent,
+					SessionKey: sessionKey,
+					Platform:   p.Name(),
+					Content:    baseResponse,
+				})
 			}
 
 			// TTS: async voice reply if enabled (skipped for silent replies)
@@ -7639,20 +7666,13 @@ channelClosed:
 			slog.Info("silent reply suppressed (channel closed)", "session", session.ID)
 			return
 		}
-		if stripped, ok := stripTrailingSilent(fullResponse); ok {
+		if stripped, ok := stripTrailingSilentWithBoundary(fullResponse, textParts, silentBoundary, e.display.HideAgentFooter); ok {
 			if strings.TrimSpace(stripped) == "" {
 				sp.discard()
 				return
 			}
 			fullResponse = stripped
 		}
-
-		e.hooks.Emit(HookEvent{
-			Event:      HookEventMessageSent,
-			SessionKey: sessionKey,
-			Platform:   p.Name(),
-			Content:    fullResponse,
-		})
 
 		if toolCount > 0 && segmentStart > 0 {
 			sp.discard()
@@ -7675,6 +7695,12 @@ channelClosed:
 				}
 			}
 		}
+		e.hooks.Emit(HookEvent{
+			Event:      HookEventMessageSent,
+			SessionKey: sessionKey,
+			Platform:   p.Name(),
+			Content:    fullResponse,
+		})
 	}
 }
 
@@ -19043,6 +19069,40 @@ func resolveUnsolicitedReply(text string) (string, bool) {
 	}
 	stripped, ok := stripTrailingSilent(text)
 	return stripped, ok && strings.TrimSpace(stripped) == ""
+}
+
+// stripTrailingSilentWithBoundary strips a trailing NO_REPLY marker from
+// baseResponse, and also checks the segment accumulated after a hidden
+// thinking/tool boundary so concatenated non-preview segments (e.g.
+// "I started the background checks." + "NO_REPLY") drop the silent marker
+// without modifying normal concatenated prose (e.g. "AAA" + "BBB").
+func stripTrailingSilentWithBoundary(baseResponse string, textParts []string, silentBoundary int, hideFooter bool) (string, bool) {
+	if stripped, ok := stripTrailingSilent(baseResponse); ok {
+		return stripped, true
+	}
+	if silentBoundary <= 0 || silentBoundary >= len(textParts) {
+		return baseResponse, false
+	}
+	prefix := strings.Join(textParts[:silentBoundary], "")
+	if hideFooter {
+		prefix = stripAgentFooterLines(prefix)
+	}
+	prefix = strings.TrimRight(ctxSelfReportRe.ReplaceAllString(prefix, ""), "\n ")
+	if prefix == "" || !strings.HasPrefix(baseResponse, prefix) {
+		return baseResponse, false
+	}
+	tail := baseResponse[len(prefix):]
+	if isSilentReply(tail) {
+		return strings.TrimRight(prefix, " \t\r\n"), true
+	}
+	if strippedTail, ok := stripTrailingSilent(tail); ok {
+		trimmedTail := strings.TrimRight(strippedTail, " \t\r\n")
+		if trimmedTail == "" {
+			return strings.TrimRight(prefix, " \t\r\n"), true
+		}
+		return prefix + trimmedTail, true
+	}
+	return baseResponse, false
 }
 
 // couldBeSilentPrefix reports whether the trimmed text is still a case-insensitive
