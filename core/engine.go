@@ -4591,6 +4591,15 @@ func (e *Engine) processInteractiveMessageWith(p Platform, msg *Message, session
 		slog.Warn("slow agent send", "elapsed", elapsed, "session", msg.SessionKey, "content_len", len(msg.Content))
 	}
 	stopTyping = nil // ownership transferred; prevent defer from double-stopping
+	// Recalling the active message stops its agent process, but messages queued
+	// after the recalled one are independent user turns and must survive. The
+	// stop released the session lock through ForceUnlock, which bumps the
+	// generation this turn captured, so this recovery must run before the
+	// ownsBusyLock guard below rejects the stale generation.
+	if e.resumePendingAfterStoppedTurn(state, session, sessions, interactiveKey, agent, workspaceDir, ccSessionKey, sessionOwnerKey, lockGen) {
+		unlocked = true // the nested processor now owns and releases the lock
+		return
+	}
 	// A dead-process watchdog may have broken this generation and started a
 	// replacement turn while the old foreground was still unwinding. Its late
 	// completion must not drain or alter the replacement's queue.
@@ -4611,15 +4620,6 @@ func (e *Engine) processInteractiveMessageWith(p Platform, msg *Message, session
 			unlocked = true
 			return
 		}
-	}
-
-	// Recalling the active message stops its agent process, but messages queued
-	// after the recalled one are independent user turns and must survive. Move
-	// them into a replacement interactive state and continue with the oldest
-	// queued message while retaining ownership of the session lock.
-	if e.resumePendingAfterStoppedTurn(state, session, sessions, interactiveKey, agent, workspaceDir, ccSessionKey, sessionOwnerKey, lockGen) {
-		unlocked = true // the nested processor now owns and releases the lock
-		return
 	}
 
 	// Arm the idle close timer BEFORE draining queued messages. The reader is
