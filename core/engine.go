@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -579,6 +580,7 @@ type interactiveState struct {
 	platform                 Platform
 	replyCtx                 any
 	currentMessageID         string
+	currentActorID           string
 	lastRecallProbeMessageID string
 	lastRecallProbeAt        time.Time
 	recallProbeInFlight      bool
@@ -759,6 +761,9 @@ type modelSwitchState struct {
 // pendingPermission represents a permission request waiting for user response.
 type pendingPermission struct {
 	RequestID       string
+	ActorID         string     // authenticated sender captured for this prompt
+	CallbackID      string     // unique per prompt, including across agent restarts
+	respondMu       sync.Mutex // serializes decisions for this prompt
 	ToolName        string
 	ToolInput       map[string]any
 	InputPreview    string
@@ -1081,9 +1086,9 @@ func (e *Engine) SetReplyFooterEnabled(show bool) {
 	e.replyFooterEnabled = show
 }
 
-// SetFilterExternalSessions controls whether /list, /switch, /delete, etc.
-// hide sessions created by direct CLI usage in the same work_dir.
-// Default false = show all sessions from the agent.
+// SetFilterExternalSessions retains the legacy configuration setting.
+// Session commands now always require unambiguous conversation ownership;
+// disabling this legacy option cannot grant access to unknown or foreign IDs.
 func (e *Engine) SetFilterExternalSessions(v bool) {
 	e.filterExternalSessions = v
 }
@@ -1216,9 +1221,10 @@ func (e *Engine) GetSessions() *SessionManager {
 	return e.sessions
 }
 
-// AddCommand registers a custom slash command.
-func (e *Engine) AddCommand(name, description, prompt, exec, workDir, source string) {
-	e.commands.Add(name, description, prompt, exec, workDir, source)
+// AddCommand registers a custom slash command. An optional quiet flag marks an
+// exec command quiet atomically on registration (see CustomCommand.Quiet).
+func (e *Engine) AddCommand(name, description, prompt, exec, workDir, source string, quiet ...bool) {
+	e.commands.Add(name, description, prompt, exec, workDir, source, quiet...)
 }
 
 // ClearCommands removes all commands from the given source.
@@ -2640,7 +2646,9 @@ func (e *Engine) initPlatformCapabilities(p Platform) {
 	}
 
 	if nav, ok := p.(UserAwareCardNavigable); ok {
-		nav.SetUserAwareCardNavigationHandler(e.handleCardNavForUser)
+		nav.SetUserAwareCardNavigationHandler(func(action, key, actor string) *Card {
+			return e.handleCardNavWithPlatform(p, action, key, actor)
+		})
 	} else if nav, ok := p.(CardNavigable); ok {
 		nav.SetCardNavigationHandler(e.handleCardNav)
 	}
@@ -3096,6 +3104,10 @@ func (e *Engine) handleMessage(p Platform, msg *Message) {
 		e.handleMessageRecall(p, msg)
 		return
 	}
+	if !sessionActorAllowed(p, msg.SessionKey, msg.UserID) {
+		e.reply(p, msg.ReplyCtx, e.i18n.T(MsgCardRequesterOnly))
+		return
+	}
 	if msg.MessageID != "" {
 		e.dedupMu.RLock()
 		dedup := e.dedup
@@ -3133,6 +3145,9 @@ func (e *Engine) handleMessage(p Platform, msg *Message) {
 		UserID:     msg.UserID,
 		UserName:   msg.UserName,
 		Content:    msg.Content,
+		// Not yet merged into Content (below): a reply that only
+		// mentions the bot carries its whole request here.
+		ExtraContent: msg.ExtraContent,
 	})
 	e.processMessage(p, msg)
 }
@@ -3284,6 +3299,11 @@ func (e *Engine) processMessage(p Platform, msg *Message) {
 			return
 		}
 		// Unrecognized slash command — fall through to agent as normal message
+	}
+
+	if !e.activeSessionOwned(sessions, msg.SessionKey) {
+		e.reply(p, msg.ReplyCtx, e.i18n.T(MsgSessionOwnershipUnknown))
+		return
 	}
 
 	// Permission responses bypass the session lock.
@@ -3602,6 +3622,12 @@ func (e *Engine) maybeAutoResetSessionOnIdle(p Platform, msg *Message, sessions 
 // the event loop sends it after the current turn's EventResult is received.
 // Returns true if the message was successfully queued, false otherwise.
 func (e *Engine) queueMessageForBusySession(p Platform, msg *Message, interactiveKey string) bool {
+	return e.queueBusySessionMessage(p, msg, interactiveKey, MsgMessageQueued)
+}
+
+// queueBusySessionMessage is queueMessageForBusySession with the reply sent
+// once the message is queued.
+func (e *Engine) queueBusySessionMessage(p Platform, msg *Message, interactiveKey string, notice MsgKey) bool {
 	e.interactiveMu.Lock()
 	state, hasState := e.interactiveStates[interactiveKey]
 	if !hasState || state == nil {
@@ -3679,7 +3705,7 @@ func (e *Engine) queueMessageForBusySession(p Platform, msg *Message, interactiv
 		"user", msg.UserName,
 		"queue_depth", queueDepth,
 	)
-	e.reply(p, msg.ReplyCtx, e.i18n.T(MsgMessageQueued))
+	e.reply(p, msg.ReplyCtx, e.i18n.T(notice))
 	return true
 }
 
@@ -3884,6 +3910,32 @@ func (e *Engine) handlePendingPermission(p Platform, msg *Message, content strin
 		return false
 	}
 found:
+	if !promptActorAllowed(p, pending.ActorID, msg.UserID) {
+		e.reply(p, msg.ReplyCtx, e.i18n.T(MsgCardRequesterOnly))
+		return true
+	}
+	pending.respondMu.Lock()
+	defer pending.respondMu.Unlock()
+	state.mu.Lock()
+	current := state.pending == pending && !state.stopped
+	state.mu.Unlock()
+	if !current {
+		return true
+	}
+	if msg.IsPermissionResponse && strings.HasPrefix(content, "perm:") {
+		parts := strings.SplitN(content, ":", 3)
+		if len(parts) != 3 || pending.CallbackID == "" || parts[1] != pending.CallbackID || len(pending.Questions) > 0 {
+			return true
+		}
+		switch parts[2] {
+		case "allow", "deny":
+			content = parts[2]
+		case "allow_all":
+			content = "allow all"
+		default:
+			return true
+		}
+	}
 
 	// An option click from an AskUserQuestion card is never a permission
 	// decision, and a click on an earlier question's card must not answer
@@ -4398,6 +4450,7 @@ func (e *Engine) processInteractiveMessageWith(p Platform, msg *Message, session
 	state.platform = p
 	state.replyCtx = msg.ReplyCtx
 	state.currentMessageID = msg.MessageID
+	state.setTurnActorLocked(msg.UserID)
 	state.currentTurnUserMessageTimeMs = msg.UserMessageTimeMs
 	state.goalContinuations = 0
 	state.deliveryLabel = msg.DeliveryLabel
@@ -4468,6 +4521,7 @@ func (e *Engine) processInteractiveMessageWith(p Platform, msg *Message, session
 	sendStart := time.Now()
 	state.mu.Lock()
 	state.currentMessageID = msg.MessageID
+	state.setTurnActorLocked(msg.UserID)
 	state.fromVoice = msg.FromVoice
 	state.silentEmpty = msg.SilentEmpty
 	state.sideText = ""
@@ -6934,6 +6988,7 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 
 			pending := &pendingPermission{
 				RequestID:    event.RequestID,
+				CallbackID:   rand.Text(),
 				ToolName:     event.ToolName,
 				ToolInput:    event.ToolInputRaw,
 				InputPreview: event.ToolInput,
@@ -6941,6 +6996,7 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 				Resolved:     make(chan struct{}),
 			}
 			state.mu.Lock()
+			pending.ActorID = state.currentActorID
 			state.pending = pending
 			state.mu.Unlock()
 
@@ -6953,7 +7009,7 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 				}
 				toolInput := truncateIf(event.ToolInput, permLimit)
 				prompt := fmt.Sprintf(e.i18n.T(MsgPermissionPrompt), event.ToolName, toolInput)
-				e.sendPermissionPrompt(p, replyCtx, prompt, event.ToolName, toolInput)
+				e.sendPermissionPrompt(p, replyCtx, prompt, event.ToolName, toolInput, pending.CallbackID)
 			}
 
 			// Stop idle timer while waiting for user permission response;
@@ -7513,6 +7569,9 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 				state.platform = queued.platform
 				state.replyCtx = queued.replyCtx
 				state.currentMessageID = queued.messageID
+				if !synthetic {
+					state.setTurnActorLocked(queued.userID)
+				}
 				state.fromVoice = queued.fromVoice
 				state.silentEmpty = queued.silentEmpty
 				state.currentTurnUserMessageTimeMs = queued.userMessageTimeMs
@@ -7905,6 +7964,7 @@ func (e *Engine) drainPendingMessages(state *interactiveState, session *Session,
 		state.platform = queued.platform
 		state.replyCtx = queued.replyCtx
 		state.currentMessageID = queued.messageID
+		state.setTurnActorLocked(queued.userID)
 		state.fromVoice = queued.fromVoice
 		state.silentEmpty = queued.silentEmpty
 		state.currentTurnUserMessageTimeMs = queued.userMessageTimeMs
@@ -8029,9 +8089,19 @@ func (e *Engine) cmdPs(p Platform, msg *Message, args []string) {
 	// When the session is idle, injecting via agentSession.Send bypasses the
 	// session lock and races with concurrent normal messages on the CLI's
 	// stdin, so reject instead.
-	_, sessions := e.sessionContextForKey(msg.SessionKey)
-	if session := sessions.GetOrCreateActive(msg.SessionKey); !session.Busy() {
+	agent, sessions := e.sessionContextForKey(msg.SessionKey)
+	session := sessions.GetOrCreateActive(msg.SessionKey)
+	if !session.Busy() {
 		e.reply(p, msg.ReplyCtx, e.i18n.T(MsgPsNoSession))
+		return
+	}
+	if perTurn, ok := state.agentSession.(PerTurnProcessSession); ok && perTurn.SpawnsProcessPerTurn() {
+		// Send would start a second agent process on the same conversation
+		// (see PerTurnProcessSession): run the P.S. as the next turn instead.
+		state.mu.Lock()
+		workspaceDir := state.workspaceDir
+		state.mu.Unlock()
+		e.queuePsAsNextTurn(p, msg, text, iKey, workspaceDir, session, sessions, agent)
 		return
 	}
 	if err := state.agentSession.Send(text, "", nil, nil); err != nil {
@@ -8040,6 +8110,24 @@ func (e *Engine) cmdPs(p Platform, msg *Message, args []string) {
 		return
 	}
 	e.reply(p, msg.ReplyCtx, e.i18n.T(MsgPsSent))
+}
+
+// queuePsAsNextTurn queues a /ps text like a message sent while the session
+// is busy, telling the user it runs after the current turn rather than in it.
+// workspaceDir is the running turn's workspace (interactiveState.workspaceDir).
+func (e *Engine) queuePsAsNextTurn(p Platform, msg *Message, text, interactiveKey, workspaceDir string, session *Session, sessions *SessionManager, agent Agent) {
+	queued := *msg
+	queued.Content = text
+	queued.Images, queued.Files = nil, nil
+	if !e.queueBusySessionMessage(p, &queued, interactiveKey, MsgPsQueued) {
+		e.reply(p, msg.ReplyCtx, e.i18n.T(MsgPsSendFailed))
+		return
+	}
+	// As for a queued message: the turn may have ended between the Busy
+	// check and the append, leaving no event loop to drain the queue.
+	if g, ok := session.TryLock(); ok {
+		go e.drainOrphanedQueue(session, sessions, interactiveKey, agent, workspaceDir, g)
+	}
 }
 
 // matchPrefix finds a unique command matching the given prefix.
@@ -8181,6 +8269,10 @@ func (e *Engine) handleCommand(p Platform, msg *Message, raw string) bool {
 
 	cmdID := matchPrefix(cmd, builtinCommands)
 
+	if sharedSessionCommand(p, msg.SessionKey, cmdID) {
+		e.reply(p, msg.ReplyCtx, e.i18n.T(MsgSessionCommandsShared))
+		return true
+	}
 	disabledCmds := e.disabledCmdsFor(msg.UserID)
 
 	if cmdID != "" && disabledCmds[cmdID] {
@@ -8608,10 +8700,10 @@ func (e *Engine) cmdNew(p Platform, msg *Message, args []string) {
 	// cleanup path may block before it reaches the actual agent Close call.
 	finishReset := e.beginSessionReset(interactiveKey)
 
-	// Clear old session's agent session ID so it cannot be resumed
+	// Archive the old conversation intact. The new Session has no agent ID
+	// or history, so its next turn starts fresh; clearing the old object would
+	// make /search and /switch unable to recover the task the user left.
 	old := sessions.GetOrCreateActive(msg.SessionKey)
-	old.SetAgentSessionID("", "")
-	old.ClearHistory()
 	sessions.NewSession(msg.SessionKey, name)
 	e.interactiveMu.Unlock()
 
@@ -8643,40 +8735,15 @@ func (e *Engine) cmdNew(p Platform, msg *Message, args []string) {
 	e.reply(p, msg.ReplyCtx, reply)
 }
 
-// applySessionFilter narrows agent sessions to those the given sessionKey may
-// see and switch to.
-//
-// filter_external_sessions governs whether sessions created by direct CLI use
-// are shown at all; when enabled only sessions cc-connect tracks remain.
-//
-// In multi-workspace mode several topics can share one workspace, and the
-// SessionManager is per-workspace (getOrCreateWorkspaceAgent), so the agent
-// reports every session in that directory. Without narrowing by sessionKey a
-// topic would list — and /switch or /delete — sessions belonging to another
-// topic. filterOwnedSessions cannot do this: it takes the union of all session
-// IDs, and its "empty means pass through" escape hatch keeps the filter inert
-// until every session has a tracked ID.
-//
-// Outside multi-workspace mode the agent's list is returned unchanged.
+// applySessionFilter is the fail-closed boundary for provider session lists.
+// Only IDs uniquely tracked under this conversation may reach commands/cards.
+// filter_external_sessions never grants access to unknown or foreign IDs.
 func (e *Engine) applySessionFilter(sessions []AgentSessionInfo, sm *SessionManager, sessionKey string) []AgentSessionInfo {
-	if e.filterExternalSessions {
-		sessions = filterOwnedSessions(sessions, sm.KnownAgentSessionIDs())
-	}
-	if !e.multiWorkspace || sm == nil || sessionKey == "" {
-		return sessions
-	}
-	// A nil map means the store predates ID tracking, so ownership cannot be
-	// established and passing everything through is the only safe answer.
-	owners := sm.AgentSessionOwners()
-	if owners == nil {
-		return sessions
-	}
+	owned := sm.OwnedAgentSessionIDs(sessionKey)
 	filtered := make([]AgentSessionInfo, 0, len(sessions))
-	for _, s := range sessions {
-		// Drop sessions another conversation owns; keep our own and unowned
-		// ones (created directly through the CLI, which records no owner).
-		if owner, taken := owners[s.ID]; !taken || owner == sessionKey {
-			filtered = append(filtered, s)
+	for _, session := range sessions {
+		if _, ok := owned[session.ID]; ok {
+			filtered = append(filtered, session)
 		}
 	}
 	return filtered
@@ -8906,6 +8973,10 @@ func (e *Engine) cmdSwitch(p Platform, msg *Message, args []string) {
 func (e *Engine) matchSession(sessions []AgentSessionInfo, manager *SessionManager, query string) *AgentSessionInfo {
 	if len(sessions) == 0 {
 		return nil
+	}
+
+	if selected, explicit := matchSessionPicker(sessions, manager, query); explicit {
+		return selected
 	}
 
 	// 1. Numeric index
@@ -10069,6 +10140,7 @@ func (e *Engine) dirApply(agent Agent, sessions *SessionManager, interactiveKey,
 				switcher.SetWorkDir(baseDir)
 			}
 			e.cleanupInteractiveState(interactiveKey)
+			sessions.invalidatePickerScope()
 
 			s := sessions.GetOrCreateActive(sessionKey)
 			s.SetAgentSessionID("", "")
@@ -10139,6 +10211,7 @@ func (e *Engine) dirApply(agent Agent, sessions *SessionManager, interactiveKey,
 		switcher.SetWorkDir(newDir)
 	}
 	e.cleanupInteractiveState(interactiveKey)
+	sessions.invalidatePickerScope()
 
 	s := sessions.GetOrCreateActive(sessionKey)
 	s.SetAgentSessionID("", "")
@@ -10222,94 +10295,6 @@ func (e *Engine) cmdDir(p Platform, msg *Message, args []string) {
 	e.reply(p, msg.ReplyCtx, successMsg)
 }
 
-// cmdSearch searches sessions by name or message content.
-// Usage: /search <keyword>
-func (e *Engine) cmdSearch(p Platform, msg *Message, args []string) {
-	if len(args) == 0 {
-		e.reply(p, msg.ReplyCtx, e.i18n.T(MsgSearchUsage))
-		return
-	}
-
-	keyword := strings.ToLower(strings.Join(args, " "))
-
-	// Get all agent sessions
-	agent, sessions, _, err := e.commandContext(p, msg)
-	if err != nil {
-		e.reply(p, msg.ReplyCtx, e.i18n.Tf(MsgWsResolutionError, err))
-		return
-	}
-	agentSessions, err := agent.ListSessions(e.ctx)
-	if err != nil {
-		e.reply(p, msg.ReplyCtx, fmt.Sprintf(e.i18n.T(MsgSearchError), err))
-		return
-	}
-	agentSessions = e.applySessionFilter(agentSessions, sessions, msg.SessionKey)
-
-	type searchResult struct {
-		id           string
-		name         string
-		summary      string
-		matchType    string // "name" or "message"
-		messageCount int
-	}
-
-	var results []searchResult
-
-	for _, s := range agentSessions {
-		// Check session name (custom name or summary)
-		customName := sessions.GetSessionName(s.ID)
-		displayName := customName
-		if displayName == "" {
-			displayName = s.Summary
-		}
-
-		// Match by name/summary
-		if strings.Contains(strings.ToLower(displayName), keyword) {
-			results = append(results, searchResult{
-				id:           s.ID,
-				name:         displayName,
-				summary:      s.Summary,
-				matchType:    "name",
-				messageCount: s.MessageCount,
-			})
-			continue
-		}
-
-		// Match by session ID prefix
-		if strings.HasPrefix(strings.ToLower(s.ID), keyword) {
-			results = append(results, searchResult{
-				id:           s.ID,
-				name:         displayName,
-				summary:      s.Summary,
-				matchType:    "id",
-				messageCount: s.MessageCount,
-			})
-			continue
-		}
-	}
-
-	if len(results) == 0 {
-		e.reply(p, msg.ReplyCtx, fmt.Sprintf(e.i18n.T(MsgSearchNoResult), keyword))
-		return
-	}
-
-	// Build result message
-	var sb strings.Builder
-	sb.WriteString(fmt.Sprintf(e.i18n.T(MsgSearchResult), len(results), keyword))
-
-	for i, r := range results {
-		shortID := r.id
-		if len(shortID) > 12 {
-			shortID = shortID[:12]
-		}
-		sb.WriteString(fmt.Sprintf("\n%d. [%s] %s", i+1, shortID, r.name))
-	}
-
-	sb.WriteString("\n\n" + e.i18n.T(MsgSearchHint))
-
-	e.reply(p, msg.ReplyCtx, sb.String())
-}
-
 func (e *Engine) cmdName(p Platform, msg *Message, args []string) {
 	if len(args) == 0 {
 		e.reply(p, msg.ReplyCtx, e.i18n.T(MsgNameUsage))
@@ -10346,6 +10331,10 @@ func (e *Engine) cmdName(p Platform, msg *Message, args []string) {
 		name = strings.Join(args[1:], " ")
 	} else {
 		// /name <name...> → current session
+		if !e.activeSessionOwned(sessions, msg.SessionKey) {
+			e.reply(p, msg.ReplyCtx, e.i18n.T(MsgSessionOwnershipUnknown))
+			return
+		}
 		session := sessions.GetOrCreateActive(msg.SessionKey)
 		targetID = session.GetAgentSessionID()
 		if targetID == "" {
@@ -10377,6 +10366,10 @@ func (e *Engine) cmdCurrent(p Platform, msg *Message) {
 			e.reply(p, msg.ReplyCtx, e.i18n.Tf(MsgWsResolutionError, err))
 			return
 		}
+		if !e.activeSessionOwned(sessions, msg.SessionKey) {
+			e.reply(p, msg.ReplyCtx, e.i18n.T(MsgSessionOwnershipUnknown))
+			return
+		}
 		s := sessions.GetOrCreateActive(msg.SessionKey)
 		agentID := s.GetAgentSessionID()
 		if agentID == "" {
@@ -10395,6 +10388,10 @@ func (e *Engine) cmdStatus(p Platform, msg *Message) {
 		agent, sessions, _, err := e.commandContext(p, msg)
 		if err != nil {
 			e.reply(p, msg.ReplyCtx, e.i18n.Tf(MsgWsResolutionError, err))
+			return
+		}
+		if !e.activeSessionOwned(sessions, msg.SessionKey) {
+			e.reply(p, msg.ReplyCtx, e.i18n.T(MsgSessionOwnershipUnknown))
 			return
 		}
 		platNames := make([]string, len(e.platforms))
@@ -10825,6 +10822,9 @@ func (e *Engine) renderDirCardSafe(sessionKey string, page int) *Card {
 
 func (e *Engine) renderStatusCard(sessionKey string, userID string) *Card {
 	agent, sessions := e.sessionContextForKey(sessionKey)
+	if !e.activeSessionOwned(sessions, sessionKey) {
+		return e.simpleCard(e.i18n.T(MsgCardTitleCurrentSession), "red", e.i18n.T(MsgSessionOwnershipUnknown))
+	}
 	platNames := make([]string, len(e.platforms))
 	var degraded []string
 	for i, pl := range e.platforms {
@@ -10999,6 +10999,10 @@ func (e *Engine) cmdHistory(p Platform, msg *Message, args []string) {
 	agent, sessions, _, err := e.commandContext(p, msg)
 	if err != nil {
 		e.reply(p, msg.ReplyCtx, e.i18n.Tf(MsgWsResolutionError, err))
+		return
+	}
+	if !e.activeSessionOwned(sessions, msg.SessionKey) {
+		e.reply(p, msg.ReplyCtx, e.i18n.T(MsgSessionOwnershipUnknown))
 		return
 	}
 	s := sessions.GetOrCreateActive(msg.SessionKey)
@@ -13539,7 +13543,7 @@ func (e *Engine) resolveOutboundSessionTarget(sessionKey string, hasAttachments 
 
 // sendPermissionPrompt sends a permission prompt with interactive buttons when
 // the platform supports them. Fallback chain: InlineButtonSender → CardSender → plain text.
-func (e *Engine) sendPermissionPrompt(p Platform, replyCtx any, prompt, toolName, toolInput string) {
+func (e *Engine) sendPermissionPrompt(p Platform, replyCtx any, prompt, toolName, toolInput, callbackID string) {
 	e.hooks.Emit(HookEvent{
 		Event:    HookEventPermissionRequested,
 		Platform: p.Name(),
@@ -13572,19 +13576,13 @@ func (e *Engine) sendPermissionPrompt(p Platform, replyCtx any, prompt, toolName
 	// Try card with buttons (Feishu/Lark)
 	if supportsCards(p) {
 		body := fmt.Sprintf(e.i18n.T(MsgPermCardBody), toolName, toolInput)
-		extra := func(label, color string) map[string]string {
-			return map[string]string{
-				"perm_label": label,
-				"perm_color": color,
-				"perm_body":  body,
-			}
-		}
+		extra := map[string]string{"perm_request_id": callbackID}
 		allowBtn := CardButton{Text: e.i18n.T(MsgPermBtnAllow), Type: "primary", Value: "perm:allow",
-			Extra: extra("✅ "+e.i18n.T(MsgPermBtnAllow), "green")}
+			Extra: extra}
 		denyBtn := CardButton{Text: e.i18n.T(MsgPermBtnDeny), Type: "danger", Value: "perm:deny",
-			Extra: extra("❌ "+e.i18n.T(MsgPermBtnDeny), "red")}
+			Extra: extra}
 		allowAllBtn := CardButton{Text: e.i18n.T(MsgPermBtnAllowAll), Type: "default", Value: "perm:allow_all",
-			Extra: extra("✅ "+e.i18n.T(MsgPermBtnAllowAll), "green")}
+			Extra: extra}
 
 		card := NewCard().
 			Title(e.i18n.T(MsgPermCardTitle), "orange").
@@ -14004,6 +14002,15 @@ func (e *Engine) handleCardNav(action string, sessionKey string) *Card {
 }
 
 func (e *Engine) handleCardNavForUser(action, sessionKey, userID string) *Card {
+	return e.handleCardNavWithPlatform(e.platformForSessionKey(sessionKey), action, sessionKey, userID)
+}
+
+// Keep the actual adapter bound to callbacks; an embedded key must not choose
+// which platform's actor/shared-session policy is consulted.
+func (e *Engine) handleCardNavWithPlatform(source Platform, action, sessionKey, userID string) *Card {
+	if !sessionActorAllowed(source, sessionKey, userID) {
+		return e.simpleCard(e.i18n.T(MsgCardTitleCurrentSession), "red", e.i18n.T(MsgCardRequesterOnly))
+	}
 	var prefix, body string
 	if i := strings.Index(action, ":"); i >= 0 {
 		prefix = action[:i]
@@ -14022,6 +14029,9 @@ func (e *Engine) handleCardNavForUser(action, sessionKey, userID string) *Card {
 	// disabled command must be refused here too: the /help card links to
 	// /provider, /dir and /upgrade whatever disabled_commands says.
 	if cmdID := cardActionCommandID(cmd); cmdID != "" {
+		if sharedSessionCommand(source, sessionKey, cmdID) {
+			return e.simpleCard("/"+cmdID, "red", e.i18n.T(MsgSessionCommandsShared))
+		}
 		if e.disabledCmdsFor(userID)[cmdID] {
 			slog.Info("audit: command_blocked",
 				"user_id", userID, "project", e.name,
@@ -14404,16 +14414,21 @@ func (e *Engine) executeCardAction(cmd, args, sessionKey string) {
 			return
 		}
 		agent, sessions := e.sessionContextForKey(sessionKey)
-		agentSessions, err := agent.ListSessions(e.ctx)
-		if err != nil || len(agentSessions) == 0 {
+		agentSessions, err := e.listCommandSessions(agent, sessions, sessionKey)
+		if err != nil {
 			return
 		}
-		agentSessions = e.applySessionFilter(agentSessions, sessions, sessionKey)
 		matched := e.matchSession(agentSessions, sessions, args)
 		if matched == nil {
 			return
 		}
 		e.cleanupInteractiveState(interactiveKey)
+		if localID, local := strings.CutPrefix(matched.ID, localSessionPrefix); local {
+			if _, err := sessions.SwitchSession(sessionKey, localID); err != nil {
+				slog.Warn("card switch: local session unavailable", "session_id", localID, "error", err)
+			}
+			return
+		}
 		// Same constraint as cmdSwitch: switching to a known agent session
 		// returns the existing Session, whose History still reflects the
 		// original conversation. Clearing it makes /status and /history report
@@ -14962,7 +14977,7 @@ func (e *Engine) submitDeleteModeSelection(sessionKey string, selectedIDs map[st
 		if _, ok := selectedIDs[agentSessions[i].ID]; !ok {
 			continue
 		}
-		if line := e.deleteSingleSessionReply(&Message{SessionKey: sessionKey}, deleter, &agentSessions[i]); line != "" {
+		if line := e.deleteSingleSessionReply(&Message{SessionKey: sessionKey}, deleter, &agentSessions[i], sessions); line != "" {
 			lines = append(lines, line)
 		}
 	}
@@ -15224,7 +15239,7 @@ func (e *Engine) renderListCard(sessionKey string, page int) (*Card, error) {
 			e.i18n.Tf(MsgListItem, marker, i+1, displayName, s.MessageCount, s.ModifiedAt.Format("01-02 15:04")),
 			fmt.Sprintf("#%d", i+1),
 			btnType,
-			fmt.Sprintf("act:/switch %d", i+1),
+			"act:/switch "+sessionPickerQuery(sessions, s.ID),
 		)
 	}
 
@@ -15367,6 +15382,9 @@ func (e *Engine) currentSessionDisplayName(agent Agent, sessions *SessionManager
 
 func (e *Engine) renderCurrentCard(sessionKey string) *Card {
 	agent, sessions := e.sessionContextForKey(sessionKey)
+	if !e.activeSessionOwned(sessions, sessionKey) {
+		return e.simpleCard(e.i18n.T(MsgCardTitleCurrentSession), "red", e.i18n.T(MsgSessionOwnershipUnknown))
+	}
 	s := sessions.GetOrCreateActive(sessionKey)
 	agentID := s.GetAgentSessionID()
 	if agentID == "" {
@@ -15383,6 +15401,9 @@ func (e *Engine) renderCurrentCard(sessionKey string) *Card {
 
 func (e *Engine) renderHistoryCard(sessionKey string) *Card {
 	agent, sessions := e.sessionContextForKey(sessionKey)
+	if !e.activeSessionOwned(sessions, sessionKey) {
+		return e.simpleCard(e.i18n.T(MsgCardTitleCurrentSession), "red", e.i18n.T(MsgSessionOwnershipUnknown))
+	}
 	s := sessions.GetOrCreateActive(sessionKey)
 	entries := s.GetHistory(10)
 
@@ -16734,7 +16755,67 @@ func (e *Engine) executeShellCommand(p Platform, msg *Message, cmd *CustomComman
 		workDir, _ = os.Getwd()
 	}
 
+	if cmd.Quiet {
+		_ = e.runShellQuiet(p, msg.ReplyCtx, execCmd, workDir, 60*time.Second, 4000)
+		return
+	}
 	_ = e.runShellWithProgress(p, msg.ReplyCtx, execCmd, workDir, 60*time.Second, 4000)
+}
+
+// runShellQuiet runs a quiet exec command (CustomCommand.Quiet): no progress
+// message, stdout sent as plain text and nothing at all when it is empty. A
+// failure is reported like runShellWithProgress reports it, preserving both
+// stdout and stderr; a timeout likewise.
+func (e *Engine) runShellQuiet(p Platform, replyCtx any, command, workDir string, timeout time.Duration, maxOutput int) error {
+	cmdLabel := truncateStr(command, 60)
+	ctx, cancel := context.WithTimeout(e.ctx, timeout)
+	defer cancel()
+	cmd := shellExecCommand(ctx, e.shell, e.shellFlag, e.shellProfile, command)
+	cmd.Dir = workDir
+	cmd.WaitDelay = time.Second
+	var stdout, stderr bytes.Buffer
+	cmd.Stdout = &stdout
+	cmd.Stderr = &stderr
+	err := cmd.Run()
+	out := strings.TrimSpace(stdout.String())
+	errOut := strings.TrimSpace(stderr.String())
+	if errors.Is(ctx.Err(), context.DeadlineExceeded) {
+		combined := joinShellStreams(out, errOut)
+		e.send(p, replyCtx, e.formatShellTimeout(cmdLabel, combined, maxOutput))
+		return fmt.Errorf("command timed out after %s", timeout)
+	}
+	// If the command itself exited 0 and only WaitDelay expired because a
+	// background child kept stdout/stderr open, do not report a failure.
+	if errors.Is(err, exec.ErrWaitDelay) && cmd.ProcessState != nil && cmd.ProcessState.ExitCode() == 0 {
+		err = nil
+	}
+	if err != nil {
+		detail := joinShellStreams(out, errOut)
+		if detail == "" {
+			detail = err.Error()
+		}
+		exitCode := -1
+		if cmd.ProcessState != nil {
+			exitCode = cmd.ProcessState.ExitCode()
+		}
+		e.reply(p, replyCtx, fmt.Sprintf("❌ `%s` (exit code %d)\n```\n%s\n```", cmdLabel, exitCode, truncateRunes(detail, maxOutput)))
+		return err
+	}
+	if out != "" {
+		e.reply(p, replyCtx, truncateRunes(out, maxOutput))
+	}
+	return nil
+}
+
+func joinShellStreams(stdout, stderr string) string {
+	switch {
+	case stdout != "" && stderr != "":
+		return stdout + "\n" + stderr
+	case stdout != "":
+		return stdout
+	default:
+		return stderr
+	}
 }
 
 func (e *Engine) cmdCommands(p Platform, msg *Message, args []string) {
@@ -17536,7 +17617,7 @@ func (e *Engine) cmdDelete(p Platform, msg *Message, args []string) {
 			e.reply(p, msg.ReplyCtx, e.i18n.T(MsgDeleteUsage))
 			return
 		}
-		e.cmdDeleteBatch(p, msg, deleter, agentSessions, indices)
+		e.cmdDeleteBatch(p, msg, deleter, agentSessions, indices, sessions)
 		return
 	}
 	var matched *AgentSessionInfo
@@ -17557,7 +17638,7 @@ func (e *Engine) cmdDelete(p Platform, msg *Message, args []string) {
 		return
 	}
 
-	e.deleteSingleSession(p, msg, deleter, matched)
+	e.deleteSingleSession(p, msg, deleter, matched, sessions)
 }
 
 func isExplicitDeleteBatchArg(arg string) bool {
@@ -17632,11 +17713,11 @@ func parseDeleteBatchIndices(spec string, max int) ([]int, error) {
 	return indices, nil
 }
 
-func (e *Engine) cmdDeleteBatch(p Platform, msg *Message, deleter SessionDeleter, sessions []AgentSessionInfo, indices []int) {
+func (e *Engine) cmdDeleteBatch(p Platform, msg *Message, deleter SessionDeleter, sessions []AgentSessionInfo, indices []int, owner *SessionManager) {
 	lines := make([]string, 0, len(indices))
 	for _, idx := range indices {
 		matched := &sessions[idx-1]
-		if line := e.deleteSingleSessionReply(msg, deleter, matched); line != "" {
+		if line := e.deleteSingleSessionReply(msg, deleter, matched, owner); line != "" {
 			lines = append(lines, line)
 		}
 	}
@@ -17647,17 +17728,19 @@ func (e *Engine) cmdDeleteBatch(p Platform, msg *Message, deleter SessionDeleter
 	e.reply(p, msg.ReplyCtx, strings.Join(lines, "\n"))
 }
 
-func (e *Engine) deleteSingleSession(p Platform, msg *Message, deleter SessionDeleter, matched *AgentSessionInfo) {
-	e.reply(p, msg.ReplyCtx, e.deleteSingleSessionReply(msg, deleter, matched))
+func (e *Engine) deleteSingleSession(p Platform, msg *Message, deleter SessionDeleter, matched *AgentSessionInfo, owner *SessionManager) {
+	e.reply(p, msg.ReplyCtx, e.deleteSingleSessionReply(msg, deleter, matched, owner))
 }
 
-func (e *Engine) deleteSingleSessionReply(msg *Message, deleter SessionDeleter, matched *AgentSessionInfo) string {
+func (e *Engine) deleteSingleSessionReply(msg *Message, deleter SessionDeleter, matched *AgentSessionInfo, sessions *SessionManager) string {
 	if matched == nil {
 		return ""
 	}
 
 	// Prevent deleting the currently active session
-	_, sessions := e.sessionContextForKey(msg.SessionKey)
+	if _, ok := sessions.OwnedAgentSessionIDs(msg.SessionKey)[matched.ID]; !ok {
+		return e.i18n.T(MsgSessionOwnershipUnknown)
+	}
 	activeSession := sessions.GetOrCreateActive(msg.SessionKey)
 	if activeSession.GetAgentSessionID() == matched.ID {
 		return e.i18n.T(MsgDeleteActiveDenied)

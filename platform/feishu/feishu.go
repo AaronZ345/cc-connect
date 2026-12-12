@@ -457,13 +457,18 @@ func newPlatform(name, domain string, opts map[string]any) (core.Platform, error
 	if v, ok := opts["reaction_emoji"].(string); ok && v == "none" {
 		reactionEmoji = ""
 	}
-	ackEmoji, _ := opts["ack_emoji"].(string)
-	ackEmoji = strings.TrimSpace(ackEmoji)
+	ackEmoji := "Get"
+	if configured, ok := opts["ack_emoji"].(string); ok {
+		ackEmoji = strings.TrimSpace(configured)
+	}
 	if strings.EqualFold(ackEmoji, "none") {
 		ackEmoji = ""
 	}
-	doneEmoji, _ := opts["done_emoji"].(string)
-	if doneEmoji == "none" {
+	doneEmoji := "Done"
+	if configured, ok := opts["done_emoji"].(string); ok {
+		doneEmoji = strings.TrimSpace(configured)
+	}
+	if strings.EqualFold(doneEmoji, "none") {
 		doneEmoji = ""
 	}
 	allowFrom, _ := opts["allow_from"].(string)
@@ -1107,6 +1112,11 @@ func (p *Platform) onCardAction(event *callback.CardActionTriggerEvent) (*callba
 		chatID = userID
 	}
 	sessionKey := p.sessionKeyFromCardAction(chatID, userID, event.Event.Action.Value)
+	if !sessionKeyInChat(sessionKey, p.Name(), chatID) || !p.SessionActorAllowed(sessionKey, userID) {
+		return &callback.CardActionTriggerResponse{Toast: &callback.Toast{
+			Type: "info", Content: p.localize(core.MsgCardRequesterOnly, requesterOnlyFallback),
+		}}, nil
+	}
 
 	// nav: / act: — synchronous card update
 	if strings.HasPrefix(actionVal, "nav:") || strings.HasPrefix(actionVal, "act:") {
@@ -1189,17 +1199,16 @@ func (p *Platform) onCardAction(event *callback.CardActionTriggerEvent) (*callba
 		}
 	}
 
-	// perm: — permission response with in-place card update
+	// Permission decisions are bound to the prompt that produced the button.
+	// The engine confirms successful submission; a callback alone is not approval.
 	if strings.HasPrefix(actionVal, "perm:") {
-		var responseText string
 		switch actionVal {
-		case "perm:allow":
-			responseText = "allow"
-		case "perm:deny":
-			responseText = "deny"
-		case "perm:allow_all":
-			responseText = "allow all"
+		case "perm:allow", "perm:deny", "perm:allow_all":
 		default:
+			return nil, nil
+		}
+		requestID, _ := event.Event.Action.Value["perm_request_id"].(string)
+		if requestID == "" || strings.Contains(requestID, ":") {
 			return nil, nil
 		}
 
@@ -1208,27 +1217,12 @@ func (p *Platform) onCardAction(event *callback.CardActionTriggerEvent) (*callba
 			SessionKey:           sessionKey,
 			Platform:             p.platformName,
 			UserID:               userID,
-			Content:              responseText,
+			Content:              "perm:" + requestID + ":" + strings.TrimPrefix(actionVal, "perm:"),
 			ReplyCtx:             rctx,
 			IsPermissionResponse: true,
 		})
 
-		permLabel, _ := event.Event.Action.Value["perm_label"].(string)
-		permColor, _ := event.Event.Action.Value["perm_color"].(string)
-		permBody, _ := event.Event.Action.Value["perm_body"].(string)
-		if permColor == "" {
-			permColor = "green"
-		}
-		cb := core.NewCard().Title(permLabel, permColor)
-		if permBody != "" {
-			cb.Markdown(permBody)
-		}
-		return &callback.CardActionTriggerResponse{
-			Card: &callback.Card{
-				Type: "raw",
-				Data: renderCardMap(cb.Build(), sessionKey),
-			},
-		}, nil
+		return nil, nil
 	}
 
 	// askq: — AskUserQuestion option selected, forward as user message
@@ -2543,8 +2537,13 @@ func (p *Platform) dispatchMessageWithHistory(ctx context.Context, msgType, cont
 				Data:     fileData,
 				FileName: fileBody.FileName,
 			}},
-			ReplyCtx:          rctx,
-			UserMessageTimeMs: createTimeMs,
+			ReplyCtx: rctx,
+			// Download can finish after a newer text message has entered the
+			// engine. Its original create_time must not make this already
+			// accepted file stale at dispatch or while draining the queue.
+			// Feishu deduplicates the message ID before downloading, and the
+			// restart-age check still runs at receipt.
+			UserMessageTimeMs: 0,
 		})
 
 	case "merge_forward":

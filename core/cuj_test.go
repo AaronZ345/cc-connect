@@ -190,6 +190,7 @@ func (a *cujAgent) StartSession(_ context.Context, _ string) (AgentSession, erro
 	}
 	a.nextID++
 	s := newCUJAgentSession()
+	s.id = fmt.Sprintf("cuj-agent-session-%d", a.nextID)
 	a.sessions = append(a.sessions, s)
 	s.pendingEvents = a.nextSessionEvents
 	s.pendingDelayMs = a.nextSessionDelayMs
@@ -207,6 +208,7 @@ func (a *cujAgent) Stop() error { return nil }
 // Tests can set reply (and optionally toolEvent) before each Send to drive
 // scenarios like "agent calls tool", "agent returns error", "agent succeeds".
 type cujAgentSession struct {
+	id     string
 	events chan Event
 	closed atomic_bool
 	mu     sync.Mutex
@@ -311,8 +313,13 @@ func (s *cujAgentSession) Send(prompt string, _ string, images []ImageAttachment
 }
 func (s *cujAgentSession) RespondPermission(_ string, _ PermissionResult) error { return nil }
 func (s *cujAgentSession) Events() <-chan Event                                 { return s.events }
-func (s *cujAgentSession) CurrentSessionID() string                             { return "cuj-agent-session" }
-func (s *cujAgentSession) Alive() bool                                          { return !s.closed.Get() }
+func (s *cujAgentSession) CurrentSessionID() string {
+	if s.id != "" {
+		return s.id
+	}
+	return "cuj-agent-session"
+}
+func (s *cujAgentSession) Alive() bool { return !s.closed.Get() }
 func (s *cujAgentSession) Close() error {
 	s.closed.Set(true)
 	s.mu.Lock()
@@ -667,47 +674,104 @@ func TestCUJ_B6_NameRenamesCurrentSession(t *testing.T) {
 // ===========================================================================
 
 func TestCUJ_B9_SearchFindsKeywordInHistory(t *testing.T) {
-	env := newCUJEnv(t)
-
-	// 1. User chats 3 different topics.
-	env.userSends("dave", "let's discuss kubernetes")
-	env.waitFor("reply 1", 2*time.Second, func() bool { return len(env.plat.getSent()) >= 1 })
-	env.userSends("dave", "now about postgres performance")
-	env.waitFor("reply 2", 2*time.Second, func() bool { return len(env.plat.getSent()) >= 2 })
-	env.userSends("dave", "and finally docker networking")
-	env.waitFor("reply 3", 2*time.Second, func() bool { return len(env.plat.getSent()) >= 3 })
-
-	// 2. User searches for a keyword from turn 2.
-	env.plat.clearSent()
-	env.userSends("dave", "/search postgres")
-
-	// 3. Wait for /search reply.
-	env.waitFor("search reply", 2*time.Second, func() bool {
-		return len(env.plat.getSent()) >= 1
-	})
-
-	// 4. Reply must mention the keyword "postgres".
-	// (Engine may render results in various formats; we just want evidence
-	// the keyword surfaced.)
-	if !env.sentContains("postgres") {
-		t.Fatalf("/search postgres reply did not surface the keyword. Got: %v",
-			env.plat.getSent())
+	// Two saved tasks, with a keyword that occurs only in the old task's
+	// second message. The old test merely asserted the echoed query appeared
+	// in the reply, so a "No sessions found" response passed it.
+	p := &stubPlatformEngine{n: "test"}
+	a := &stubListAgent{sessions: []AgentSessionInfo{
+		{ID: "old-task", Summary: "deployment", MessageCount: 2},
+		{ID: "new-task", Summary: "networking", MessageCount: 1},
+	}}
+	e := NewEngine("test", a, []Platform{p}, "", LangEnglish)
+	t.Cleanup(func() { _ = e.Stop() })
+	const key = "test:dave"
+	old := e.sessions.NewSession(key, "deployment")
+	old.SetAgentSessionID("old-task", "stub")
+	old.AddHistory("user", "deploy the service")
+	old.AddHistory("assistant", "postgres pool tuned to 12")
+	send := func(content string) string {
+		t.Helper()
+		p.clearSent()
+		e.ReceiveMessage(p, &Message{Platform: p.Name(), SessionKey: key, UserID: "dave", Content: content})
+		return strings.Join(p.getSent(), "\n")
 	}
+	// User actions go through the real /new handler, which must archive rather
+	// than erase the earlier task before search can find it.
+	send("/new networking")
+	if text := send("/history"); !strings.Contains(text, "No conversation history") && !strings.Contains(text, "No history") {
+		t.Fatalf("new session must start empty: %s", text)
+	}
+	// List, find an earlier message, switch, read the old history.
+	if text := send("/list"); !strings.Contains(text, "deployment") || !strings.Contains(text, "networking") {
+		t.Fatalf("list: %s", text)
+	}
+	result := send("/search postgres")
+	var command string
+	for _, line := range strings.Split(result, "\n") {
+		if strings.HasPrefix(line, "/switch ") {
+			command = line
+			break
+		}
+	}
+	if command == "" || !strings.Contains(result, "pool tuned to 12") {
+		t.Fatalf("search must find a result, not just echo the query: %s", result)
+	}
+	if text := send(command); !strings.Contains(text, "old-task") {
+		t.Fatalf("switch: %s", text)
+	}
+	if text := send("/history"); !strings.Contains(text, "pool tuned to 12") || strings.Contains(text, "docker networking") {
+		t.Fatalf("restored history: %s", text)
+	}
+	if text := send("/search neverMentionedKeyword12345"); !strings.Contains(text, "No sessions found") || strings.Contains(text, "\n/switch ") {
+		t.Fatalf("negative search: %s", text)
+	}
+}
 
-	// 5. Negative case: searching a keyword that does not appear in history
-	// should not falsely surface it.
-	env.plat.clearSent()
-	env.userSends("dave", "/search neverMentionedKeyword12345")
-	env.waitFor("search negative reply", 2*time.Second, func() bool {
-		return len(env.plat.getSent()) >= 1
-	})
-	for _, s := range env.plat.getSent() {
-		// The string "neverMentionedKeyword12345" might appear as the
-		// echo of the query — but it should not appear as a result
-		// from history. We accept that the query is echoed; we assert
-		// no false positive from history by checking that history did
-		// not change.
-		_ = s
+// CUJ: copy a search result in project A, move to project B (which also has
+// local session s1), then use the old result. B must keep its current task.
+func TestCUJ_B15_StaleSearchCannotSelectDraftInAnotherWorkspace(t *testing.T) {
+	e := newTestEngineWithMultiWorkspaceAgent(t, t.TempDir())
+	t.Cleanup(func() { _ = e.Stop() })
+	p := &stubPlatformEngine{n: "test"}
+	msg := &Message{SessionKey: "test:room:user", ChatID: "room", UserID: "user", Platform: "test"}
+	alpha, beta := t.TempDir(), t.TempDir()
+	e.workspaceBindings.Bind("project:test", e.effectiveWorkspaceChannelKey(msg), "room", alpha)
+	_, a, _, err := e.commandContext(p, msg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	oldDraft := a.NewSession(msg.SessionKey, "needle draft")
+	_, b, err := e.getOrCreateWorkspaceAgent(beta)
+	if err != nil {
+		t.Fatal(err)
+	}
+	otherDraft := b.NewSession(msg.SessionKey, "unrelated B draft")
+	otherDraft.AddHistory("user", "do not select this B draft")
+	if oldDraft.ID != otherDraft.ID {
+		t.Fatal("fixture must reproduce local ID reuse across workspaces")
+	}
+	b.NewSession(msg.SessionKey, "current B task").AddHistory("user", "stay on the current B task")
+	send := func(command string) string {
+		t.Helper()
+		p.clearSent()
+		copy := *msg
+		copy.Content = command
+		e.ReceiveMessage(p, &copy)
+		return strings.Join(p.getSent(), "\n")
+	}
+	var command string
+	for _, line := range strings.Split(send("/search needle"), "\n") {
+		if strings.HasPrefix(line, "/switch ") {
+			command = line
+		}
+	}
+	if command == "" {
+		t.Fatal("search did not return a usable switch command")
+	}
+	send("/workspace route " + beta)
+	send(command)
+	if text := send("/history"); !strings.Contains(text, "stay on the current B task") || strings.Contains(text, "do not select") {
+		t.Fatalf("old A result selected the wrong task in B: %s", text)
 	}
 }
 
@@ -3029,4 +3093,188 @@ type reasoningJourneyPlatform struct {
 
 func (p *reasoningJourneyPlatform) SetCardNavigationHandler(h CardNavigationHandler) {
 	p.navigation = h
+}
+
+type cujPermissionCardPlatform struct {
+	stubPlatformEngine
+	cards chan *Card
+}
+
+func (p *cujPermissionCardPlatform) SendCard(_ context.Context, _ any, card *Card) error {
+	p.cards <- card
+	return nil
+}
+
+func (p *cujPermissionCardPlatform) ReplyCard(ctx context.Context, rc any, card *Card) error {
+	return p.SendCard(ctx, rc, card)
+}
+
+type cujBoundPermissionAgent struct {
+	stubAgent
+	session *cujBoundPermissionSession
+}
+
+func (a *cujBoundPermissionAgent) StartSession(context.Context, string) (AgentSession, error) {
+	return a.session, nil
+}
+
+type cujBoundPermissionSession struct{ *cujAgentSession }
+
+func (s *cujBoundPermissionSession) Send(string, string, []ImageAttachment, []FileAttachment) error {
+	s.events <- Event{Type: EventPermissionRequest, RequestID: "first", ToolName: "Bash", ToolInput: "first command"}
+	return nil
+}
+
+func (s *cujBoundPermissionSession) RespondPermission(id string, result PermissionResult) error {
+	if id == "first" {
+		s.events <- Event{Type: EventPermissionRequest, RequestID: "second", ToolName: "Patch", ToolInput: "second change"}
+	} else {
+		s.events <- Event{Type: EventResult, Content: "second decision: " + result.Behavior, Done: true}
+	}
+	return nil
+}
+
+// Submit work, allow the first tool, tap its old allow-all button, then deny
+// the second tool. Old cards must neither approve a new request nor enable
+// session-wide approval, even while another prompt is waiting.
+func TestCUJ_C8_RequestBoundPermissionCards(t *testing.T) {
+	p := &cujPermissionCardPlatform{stubPlatformEngine: stubPlatformEngine{n: "card"}, cards: make(chan *Card, 8)}
+	s := &cujBoundPermissionSession{newCUJAgentSession()}
+	e := NewEngine("bound-permissions", &cujBoundPermissionAgent{session: s}, []Platform{p}, filepath.Join(t.TempDir(), "sessions.json"), LangEnglish)
+	t.Cleanup(func() { _ = e.Stop() })
+	key := "card:user"
+	message := func(content string, callback bool) {
+		e.ReceiveMessage(p, &Message{SessionKey: key, Platform: "card", UserID: "user", Content: content, IsPermissionResponse: callback})
+	}
+	awaitCard := func() string {
+		t.Helper()
+		select {
+		case card := <-p.cards:
+			var token string
+			buttons := 0
+			for _, element := range card.Elements {
+				if actions, ok := element.(CardActions); ok {
+					for _, button := range actions.Buttons {
+						buttons++
+						value := button.Extra["perm_request_id"]
+						if value == "" || (token != "" && token != value) {
+							t.Fatal("permission buttons must share a nonempty request binding")
+						}
+						token = value
+					}
+				}
+			}
+			if buttons != 3 {
+				t.Fatalf("permission card has %d buttons, want 3", buttons)
+			}
+			return token
+		case <-time.After(3 * time.Second):
+			t.Fatal("permission card was not delivered")
+			return ""
+		}
+	}
+	message("run two tools", false)
+	first := awaitCard()
+	message("perm:"+first+":allow", true)
+	second := awaitCard()
+	if first == second {
+		t.Fatal("successive prompts reused the same binding")
+	}
+	message("perm:"+first+":allow_all", true)
+	message("perm:"+second+":deny", true)
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		if strings.Contains(strings.Join(p.getSent(), "\n"), "second decision: deny") {
+			return
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	t.Fatalf("stale allow-all must leave the next request available to deny: %v", p.getSent())
+}
+
+// A shared conversation does not make another member the task's approver.
+func TestCUJ_H6_SharedPermissionStaysWithRequester(t *testing.T) {
+	p := &strictTeamPlatform{stubPlatformEngine: stubPlatformEngine{n: "test"}, shared: true}
+	agent := &cujAgent{nextSessionEvents: []Event{
+		{Type: EventPermissionRequest, RequestID: "team-permission", ToolName: "Bash", ToolInput: "example operation"},
+		{Type: EventResult, Content: "approved task completed", Done: true},
+	}}
+	e := NewEngine("team", agent, []Platform{p}, "", LangEnglish)
+	t.Cleanup(func() { _ = e.Stop() })
+	send := func(actor, content string) {
+		e.ReceiveMessage(p, &Message{Platform: "test", SessionKey: "test:shared", UserID: actor, Content: content, ReplyCtx: "ctx"})
+	}
+	waitFor := func(want string) {
+		t.Helper()
+		deadline := time.Now().Add(3 * time.Second)
+		for time.Now().Before(deadline) {
+			if strings.Contains(strings.Join(p.getSent(), "\n"), want) {
+				return
+			}
+			time.Sleep(5 * time.Millisecond)
+		}
+		t.Fatalf("missing %q in platform replies: %v", want, p.getSent())
+	}
+	// User action 1: Alice starts a task that requires permission.
+	send("alice", "perform the example operation")
+	waitFor("Bash")
+	// User action 2: Bob's reply must visibly refuse the attempted decision.
+	send("bob", "allow")
+	waitFor(e.i18n.T(MsgCardRequesterOnly))
+	if strings.Contains(strings.Join(p.getSent(), "\n"), "approved task completed") {
+		t.Fatal("another member's response completed the protected task")
+	}
+	// User action 3: The original requester can approve and see completion.
+	send("alice", "allow")
+	waitFor("approved task completed")
+}
+
+func TestCUJ_B13_PrivateSessionCommandsNeverCrossUsers(t *testing.T) {
+	for _, platform := range []string{"feishu", "wecom"} {
+		t.Run(platform, func(t *testing.T) {
+			e, p, _, msg := newTeamSessionEnv(t, platform)
+			send := func(command string) string {
+				p.clearSent()
+				next := *msg
+				next.Content = command
+				e.ReceiveMessage(p, &next)
+				return strings.Join(p.getSent(), "\n")
+			}
+			// List/search must show a real owned record, not merely echo the query.
+			if got := send("/list"); !strings.Contains(got, "Alice private summary") || strings.Contains(got, "Bob private summary") {
+				t.Fatalf("private list: %q", got)
+			}
+			found := send("/search Alice")
+			if !strings.Contains(found, "Alice private summary") || strings.Contains(found, "Bob private summary") {
+				t.Fatalf("owned search did not return the expected record: %q", found)
+			}
+			var switchCommand string
+			for _, line := range strings.Split(found, "\n") {
+				if strings.HasPrefix(line, "/switch ") {
+					switchCommand = line
+					break
+				}
+			}
+			if switchCommand == "" {
+				t.Fatalf("owned search omitted a switch command: %q", found)
+			}
+			send("/new")
+			if got := send(switchCommand); !strings.Contains(got, "Alice private summary") {
+				t.Fatalf("copied search command did not restore the owned session: %q", got)
+			}
+			if got := send("/switch bob-session"); !strings.Contains(got, e.i18n.Tf(MsgSwitchNoMatch, "bob-session")) {
+				t.Fatalf("foreign switch was not visibly refused: %q", got)
+			}
+			if got := send("/history 10"); !strings.Contains(got, "alice-session-private-history") || strings.Contains(got, "bob-session-private-history") {
+				t.Fatalf("history after refused switch: %q", got)
+			}
+			send("/new")
+			if got := send("/switch 1"); !strings.Contains(got, "Alice private summary") {
+				t.Fatalf("own session did not remain resumable: %q", got)
+			}
+			if got := send("/history 10"); !strings.Contains(got, "alice-session-private-history") {
+				t.Fatalf("resumed history was not restored: %q", got)
+			}
+		})
+	}
 }

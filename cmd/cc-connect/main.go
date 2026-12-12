@@ -251,6 +251,12 @@ func main() {
 		return
 	}
 
+	// Offline diagnostics must not inherit network or log-file side effects
+	// from normal startup, including in release builds and daemon environments.
+	if isOfflineDoctorCommand(rootOpts.args) && runTopLevelCommand(rootOpts.args) {
+		return
+	}
+
 	checkUpdateAsync()
 	// When started as a daemon (CC_LOG_FILE set), redirect logs to a rotating file.
 	// Pure CLI queries exit above before opening files or checking updates.
@@ -525,7 +531,7 @@ func main() {
 
 		// Wire global custom commands
 		for _, c := range cfg.Commands {
-			engine.AddCommand(c.Name, c.Description, c.Prompt, c.Exec, c.WorkDir, "config")
+			engine.AddCommand(c.Name, c.Description, c.Prompt, c.Exec, c.WorkDir, "config", c.Quiet)
 		}
 
 		// Wire command persistence callbacks
@@ -1724,6 +1730,8 @@ Flags:
   --help             Show this help message
 
 Commands:
+  doctor             Offline five-stage preflight (--config, --project, --format json)
+
   daemon             Manage cc-connect as a background service (systemd/launchd/schtasks)
     install          Install and start the daemon service
     uninstall        Remove the daemon service
@@ -1965,7 +1973,7 @@ func reloadConfig(configPath, projName string, engine *core.Engine) (*core.Confi
 	// Reload custom commands
 	engine.ClearCommands("config")
 	for _, c := range cfg.Commands {
-		engine.AddCommand(c.Name, c.Description, c.Prompt, c.Exec, c.WorkDir, "config")
+		engine.AddCommand(c.Name, c.Description, c.Prompt, c.Exec, c.WorkDir, "config", c.Quiet)
 	}
 	result.CommandsUpdated = len(cfg.Commands)
 
