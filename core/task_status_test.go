@@ -3,6 +3,7 @@ package core
 import (
 	"errors"
 	"fmt"
+	"os"
 	"path/filepath"
 	"testing"
 	"time"
@@ -110,6 +111,21 @@ func TestTaskStatusTracksQueuedMessagesSeparately(t *testing.T) {
 	if got, ok := reloaded.Get(key, "second"); !ok || got.Phase != TaskCompleted {
 		t.Fatalf("reloaded queued status = %+v, found=%v", got, ok)
 	}
+
+	// The queued turn's final receipt and its session save land after the
+	// phase assertions. Stop the engine, then retry removal within a bounded
+	// interval so t.TempDir's cleanup does not race that last write.
+	if err := env.engine.Stop(); err != nil {
+		t.Fatalf("stop engine: %v", err)
+	}
+	dir := filepath.Dir(path)
+	for range 50 {
+		if err := os.RemoveAll(dir); err == nil {
+			return
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	t.Fatalf("temp dir %s stayed busy after engine stop", dir)
 }
 
 func TestTaskStatusStoreBoundsHistoryAndSeparatesProjects(t *testing.T) {
