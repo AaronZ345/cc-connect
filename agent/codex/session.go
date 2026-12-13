@@ -475,9 +475,16 @@ func (cs *codexSession) readLoop(cmd *exec.Cmd, stdout io.ReadCloser, stderrBuf 
 				// EventResult/EventError has already been delivered. ErrWaitDelay
 				// means only an inherited pipe outlived the codex process.
 				slog.Warn("codexSession: process cleanup after terminal event", "error", waitErr)
-			} else if stderrMsg != "" {
+			} else if stderrMsg != "" && cs.ctx.Err() == nil {
+				// Close cancels the session before killing the group. A killed
+				// child can still report on stderr during teardown, and an error
+				// event would race the sealed event channel. Report failures only
+				// while the session is live.
 				slog.Error("codexSession: process failed", "error", waitErr, "stderr", stderrMsg)
 				evt := core.Event{Type: core.EventError, Error: fmt.Errorf("%s", stderrMsg)}
+				// Respect cancellation here too: a full event buffer must not
+				// pin the read loop past Close, otherwise wg.Done never runs
+				// and the events channel is never closed.
 				select {
 				case cs.events <- evt:
 				case <-cs.ctx.Done():
@@ -534,6 +541,11 @@ func (cs *codexSession) readLoop(cmd *exec.Cmd, stdout io.ReadCloser, stderrBuf 
 			// WaitDelay or the EOF guard can close the reader after the
 			// terminal event. The result is already in the event stream.
 			slog.Debug("codexSession: stdout closed after terminal event", "error", err)
+			return
+		}
+		// Close cancels before it force-kills the group. A read error caused by
+		// that teardown is not a turn event and must not race the channel seal.
+		if cs.ctx.Err() != nil {
 			return
 		}
 		slog.Error("codexSession: read stdout error", "error", err)
