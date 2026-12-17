@@ -1164,7 +1164,7 @@ func (cs *codexSession) Close() error {
 					close(cs.events)
 				})
 			}()
-			return nil
+			return fmt.Errorf("codexSession: force kill wait timed out after %s", codexSessionForceKillWait)
 		}
 	}
 }
