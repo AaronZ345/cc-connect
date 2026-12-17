@@ -5367,7 +5367,7 @@ func TestDeleteMode_SubmitBlocksAnotherChatsActiveSession(t *testing.T) {
 	if resultCard := e.handleCardNav("act:/delete-mode submit", msg.SessionKey); resultCard == nil {
 		t.Fatal("expected deleting card")
 	}
-	waitDeleteModePhase(t, e, msg.SessionKey, "result")
+	waitDeleteModeResult(t, e, p, msg.SessionKey)
 	if len(agent.deleted) != 0 {
 		t.Fatalf("deleted = %v, want none", agent.deleted)
 	}
