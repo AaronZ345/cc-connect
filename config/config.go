@@ -204,6 +204,13 @@ const (
 	DisplayModeQuiet   = "quiet"   // hide thinking/tool, all text appends to one card
 )
 
+// Narration values: where text an agent writes before a tool call or a
+// thinking block goes.
+const (
+	NarrationMessage  = "message"  // messages of their own (default)
+	NarrationProgress = "progress" // the turn's progress card; only the answer is a message
+)
+
 // DisplayConfig controls how intermediate messages (thinking, tool output) are shown.
 type DisplayConfig struct {
 	Mode                 *string `toml:"mode"`                   // "full" (default), "compact", or "quiet"
@@ -212,6 +219,7 @@ type DisplayConfig struct {
 	ThinkingMaxLen       *int    `toml:"thinking_max_len"`       // max chars for thinking messages; 0 = no truncation; default 300
 	ToolMaxLen           *int    `toml:"tool_max_len"`           // max chars for tool use messages; 0 = no truncation; default 500
 	ToolMessages         *bool   `toml:"tool_messages"`          // whether tool progress messages are shown; default true
+	Narration            *string `toml:"narration"`              // "message" (default) or "progress"
 	HistoryMaxLen        *int    `toml:"history_max_len"`        // max chars per /history entry; 0 = no truncation; default 1000
 	ShowContextIndicator *bool   `toml:"show_context_indicator"` // whether [ctx: ~N%] suffix is shown; default true
 	ReplyFooter          *bool   `toml:"reply_footer"`           // whether Codex-like footer is shown; default true
@@ -563,6 +571,8 @@ type ProjectConfig struct {
 	// entirely (the per-line indicator flags above become no-ops).
 	ReplyFooter      *bool        `toml:"reply_footer,omitempty"`
 	InjectSender     *bool        `toml:"inject_sender,omitempty"`     // prepend sender identity (platform + user ID) to each message sent to the agent
+	InjectSentAt     *bool        `toml:"inject_sent_at,omitempty"`    // with inject_sender, also add the platform send time (sent_at) to the sender header
+	SentAtTimezone   string       `toml:"sent_at_timezone,omitempty"`  // IANA zone for sent_at, e.g. "Asia/Shanghai"; empty = host local time
 	DisabledCommands []string     `toml:"disabled_commands,omitempty"` // commands to disable for this project (e.g. ["restart", "upgrade"])
 	AdminFrom        string       `toml:"admin_from,omitempty"`        // comma-separated user IDs allowed to run privileged commands; "*" = all allowed users
 	Users            *UsersConfig `toml:"users,omitempty"`             // per-user role config; nil = legacy behavior
@@ -601,6 +611,10 @@ type ProjectConfig struct {
 	Shell string `toml:"shell,omitempty"`
 	// ShellProfile overrides the global shell_profile for this project.
 	ShellProfile string `toml:"shell_profile,omitempty"`
+	// BusyMessageMode controls plain-text messages received during a running task.
+	// Empty or "queue" preserves FIFO queuing; "steer" uses native steering
+	// when the agent supports it, falling back to the queue otherwise.
+	BusyMessageMode string `toml:"busy_message_mode,omitempty"`
 }
 
 type AgentConfig struct {
@@ -906,6 +920,22 @@ func projectQuietEffective(cfg *Config, proj *ProjectConfig) bool {
 	return false
 }
 
+// EffectiveNarration resolves [display] narration: project, then global,
+// then "message". Values are matched case-insensitively, like card_mode.
+func EffectiveNarration(cfg *Config, proj *ProjectConfig) string {
+	if proj != nil && proj.Display != nil && proj.Display.Narration != nil {
+		return normalizeNarration(*proj.Display.Narration)
+	}
+	if cfg.Display.Narration != nil {
+		return normalizeNarration(*cfg.Display.Narration)
+	}
+	return NarrationMessage
+}
+
+func normalizeNarration(v string) string {
+	return strings.ToLower(strings.TrimSpace(v))
+}
+
 // EffectiveDisplay resolves the per-project [projects.display] override on top
 // of the global [display] block, falling back to built-in defaults.
 //
@@ -1158,6 +1188,11 @@ func (c *Config) validateInternal(permissive bool) error {
 		if proj.AgentSessionIdleTimeoutMins != nil && *proj.AgentSessionIdleTimeoutMins < 0 {
 			return fmt.Errorf("config: %s.agent_session_idle_timeout_mins must be >= 0", prefix)
 		}
+		switch strings.ToLower(strings.TrimSpace(proj.BusyMessageMode)) {
+		case "", "queue", "steer":
+		default:
+			return fmt.Errorf("config: %s.busy_message_mode must be \"queue\" or \"steer\" (got %q)", prefix, proj.BusyMessageMode)
+		}
 		if err := validateRunAsUser(prefix, proj.RunAsUser); err != nil {
 			return err
 		}
@@ -1198,6 +1233,13 @@ func validateDisplayConfig(prefix string, display *DisplayConfig) error {
 	if display.HistoryMaxLen != nil && *display.HistoryMaxLen < 0 {
 		return fmt.Errorf("config: %s.history_max_len must be >= 0", prefix)
 	}
+	if display.Narration != nil {
+		switch normalizeNarration(*display.Narration) {
+		case NarrationMessage, NarrationProgress:
+		default:
+			return fmt.Errorf("config: %s.narration must be \"message\" or \"progress\"", prefix)
+		}
+	}
 	return nil
 }
 
@@ -1208,9 +1250,10 @@ var supportedReferenceAgents = map[string]struct{}{
 }
 
 var supportedReferencePlatforms = map[string]struct{}{
-	"all":    {},
-	"feishu": {},
-	"weixin": {},
+	"all":       {},
+	"feishu":    {},
+	"weixin":    {},
+	"cloud_web": {},
 }
 
 var supportedReferenceDisplayPaths = map[string]struct{}{

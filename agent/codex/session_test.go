@@ -1268,7 +1268,7 @@ func TestReadLoopProcessExitRespectsCancel(t *testing.T) {
 		t.Fatalf("start: %v", err)
 	}
 	cs.wg.Add(1)
-	go cs.readLoop(cmd, stdout, &stderrBuf, time.Second, time.Second)
+	go cs.readLoop(cmd, stdout, &stderrBuf, time.Second, time.Second, nil)
 
 	time.Sleep(150 * time.Millisecond)
 	cancel()

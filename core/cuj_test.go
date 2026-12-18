@@ -1327,6 +1327,16 @@ func TestCUJ_B12_RestartRestoresEverything(t *testing.T) {
 				time.Sleep(10 * time.Millisecond)
 			}
 		}
+		// The turn goroutine appends history before it saves and releases the
+		// session. Wait for that boundary before the test mutates the same
+		// store from this goroutine.
+		busyDeadline := time.Now().Add(3 * time.Second)
+		for e1.sessions.GetOrCreateActive(sessionKey).Busy() {
+			if time.Now().After(busyDeadline) {
+				t.Fatal("run1: turn did not release the session")
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
 		// Save agent session id explicitly so we can check it survives.
 		// IMPORTANT: agent name must match the agent in run2 — otherwise
 		// SessionManager intentionally invalidates the ID on load (cross-
@@ -1604,7 +1614,6 @@ func TestCUJ_A2_MultiTurnAgentReceivesHistory(t *testing.T) {
 // Each turn receives a reply, and only that turn's images reach the agent.
 func TestCUJ_A3_ImageReachesAgent(t *testing.T) {
 	env := newCUJEnv(t)
-	t.Cleanup(func() { _ = env.engine.Stop() })
 	turns := []struct {
 		content string
 		images  []ImageAttachment
@@ -2601,6 +2610,42 @@ func TestCUJ_G4_AgentCrashReturnsErrorAndRecovers(t *testing.T) {
 	}
 }
 
+// CUJ-G7 · A rejected resume resets context once. The next message uses
+// the new conversation without another warning or a manual /new.
+func TestCUJ_G7_RejectedResumeRetriesOnce(t *testing.T) {
+	env := newCUJEnv(t)
+	send := func(prompt, want string) {
+		t.Helper()
+		key := env.userSends("g7", prompt)
+		env.waitFor(want, 3*time.Second, func() bool { return env.sentContains(want) })
+		env.waitForSessionIdle(env.activeSession(key))
+	}
+	send("start a conversation", "ok")
+	env.agent.mu.Lock()
+	s := env.agent.sessions[0]
+	env.agent.mu.Unlock()
+	s.mu.Lock()
+	s.nextEventOverride = &Event{
+		Type: EventError, Error: errors.New("resume rejected"),
+		ResumeFailure: &ResumeFailure{SessionID: s.id, RetryFresh: func() error {
+			s.id = "fresh"
+			s.events <- Event{Type: EventResult, Content: "recovered answer", Done: true}
+			return nil
+		}},
+	}
+	s.reply = "continued answer"
+	s.mu.Unlock()
+
+	send("ask after a provider change", "recovered answer")
+	send("continue", "continued answer")
+	replies := strings.Join(env.plat.getSent(), "\n")
+	notice := env.engine.i18n.T(MsgSessionResumeReset)
+	if strings.Count(replies, notice) != 1 || strings.Index(replies, notice) > strings.Index(replies, "recovered answer") ||
+		strings.Count(replies, "recovered answer") != 1 || strings.Contains(replies, "resume rejected") {
+		t.Fatalf("expected a single reset notice before the new answer, got %q", replies)
+	}
+}
+
 // CUJ-G5 · Tool call failure: agent emits EventError mid-turn (e.g. bash
 // tool exits non-zero, file write permission denied). User must see the
 // error reflected in the platform reply — not silence.
@@ -2611,11 +2656,6 @@ func TestCUJ_G4_AgentCrashReturnsErrorAndRecovers(t *testing.T) {
 // reaches the user's screen.
 func TestCUJ_G5_ToolFailureSurfacesToUser(t *testing.T) {
 	env := newCUJEnv(t)
-	t.Cleanup(func() {
-		if err := env.engine.Stop(); err != nil {
-			t.Error(err)
-		}
-	})
 
 	// Establish a session.
 	env.userSends("g5", "hello")
@@ -2771,6 +2811,46 @@ func TestCUJ_I3_DisplayModesLinkedToIntegration(t *testing.T) {
 // for the next message.
 func TestCUJ_I4_StreamingToggleLinkedToIntegration(t *testing.T) {
 	t.Log("CUJ-I4: covered by release-gate TestCC_STREAM_01_off + TestCC_STREAM_02_on + core/streaming_test.go (14 unit tests)")
+}
+
+func TestCUJ_I6_UsageCardKeepsAllGroupsAfterLanguageSwitch(t *testing.T) {
+	p := &stubCardPlatform{stubPlatformEngine: stubPlatformEngine{n: "feishu"}}
+	agent := &stubUsageAgent{report: &UsageReport{
+		ShowAllBuckets: true,
+		Buckets: []UsageBucket{
+			{Name: "Group A", Windows: []UsageWindow{
+				{UsedPercent: 23, WindowSeconds: 18000, ResetAfterSeconds: 3600},
+				{UsedPercent: 42, WindowSeconds: 604800, ResetAfterSeconds: 86400},
+			}},
+			{Name: "Group B", Windows: []UsageWindow{
+				{UsedPercent: 100, WindowSeconds: 18000, ResetAfterSeconds: 7200},
+				{Name: "Monthly limit", UsedPercent: 10},
+			}},
+		},
+	}}
+	e := NewEngine("test", agent, []Platform{p}, t.TempDir(), LangEnglish)
+	t.Cleanup(func() { _ = e.Stop() })
+	send := func(command string) {
+		e.ReceiveMessage(p, &Message{SessionKey: "feishu:user1", Platform: p.Name(),
+			UserID: "user1", ReplyCtx: "ctx", Content: command})
+	}
+	checkCard := func(wantCount int, labels ...string) {
+		t.Helper()
+		if len(p.repliedCards) != wantCount {
+			t.Fatalf("replied with %d cards, want %d", len(p.repliedCards), wantCount)
+		}
+		got := p.repliedCards[wantCount-1].RenderText()
+		for _, want := range append(labels, "Group A", "Group B", "Monthly limit") {
+			if !strings.Contains(got, want) {
+				t.Fatalf("usage card = %q, missing %q", got, want)
+			}
+		}
+	}
+	send("/usage")
+	checkCard(1, "Remaining: 77%", "Remaining: 58%", "Remaining: 0%", "Resets: 2h", "Remaining: 90%")
+	send("/lang zh")
+	send("/usage")
+	checkCard(2, "剩余：77%", "剩余：58%", "剩余：0%", "重置：2小时", "剩余：90%")
 }
 
 type referenceRenderCUJAgent struct{ *cujAgent }
@@ -3748,4 +3828,39 @@ func TestCUJ_B16_MissingWorkspaceCanReturnToSavedTask(t *testing.T) {
 	if got := send("/history 10"); !strings.Contains(got, "original task details") {
 		t.Fatalf("recovery lost saved history: %q", got)
 	}
+}
+
+func TestCUJ_A25_BusySteerRejectedImageFallsBackOnce(t *testing.T) {
+	env := newBusySteerCUJEnv(t, "")
+	env.send("original task")
+	env.input("original task")
+	env.awaitSteerReady()
+	images := []ImageAttachment{{FileName: "unknown.png", Data: []byte("image")}}
+	files := []FileAttachment{{FileName: "notes.txt", Data: []byte("notes")}}
+	env.sendMedia("keep this explanation", images, files, nil)
+	assertBusySteerCUJMedia(t, env.steer("keep this explanation"), images, files)
+	env.s.ackErr <- &SteerNotAcceptedError{Err: fmt.Errorf("invalid image metadata")}
+	env.visible(env.e.i18n.T(MsgSteerFallbackQueue))
+	env.assertNoOrdinaryInput()
+	env.finish("original task answer")
+	assertBusySteerCUJMedia(t, env.input("keep this explanation"), images, files)
+	env.finish("explanation answer")
+	env.wait("queued explanation completed", func() bool {
+		return !env.e.sessions.GetOrCreateActive("test:steer-user").Busy()
+	})
+	env.send("next task")
+	env.input("next task")
+	env.finish("next task answer")
+	env.wait("next task completed", func() bool {
+		return !env.e.sessions.GetOrCreateActive("test:steer-user").Busy()
+	})
+	env.send("/history")
+	env.visible("📜 History")
+	for _, reply := range env.p.getSent() {
+		if strings.Contains(reply, "📜 History") && strings.Count(reply, "keep this explanation") != 1 {
+			t.Fatalf("queued explanation must appear once in history: %s", reply)
+		}
+	}
+	env.assertNoOrdinaryInput()
+	env.assertNoNativeSteer()
 }
