@@ -889,6 +889,16 @@ name = "my-backend"
 # shell = "/bin/fish"                        # Per-project shell override / 项目级 shell 覆盖
 # shell_profile = "source ~/.config/fish/config.fish"  # Per-project shell profile / 项目级 shell profile
 #
+# Optional project-wide review for tool permission requests reported by the agent.
+# Reviewers must be able to use the card in the same conversation. For a
+# reviewer other than the requester, use a shared Feishu/Lark conversation.
+# The request is denied on expiry or when the approval card cannot be delivered.
+# Enable interactive cards and use an agent mode that reports permission asks.
+# Put [projects.permission_review] after the project's own scalar fields.
+# [projects.permission_review]
+# approvers = ["feishu:reviewer_id"]
+# timeout_secs = 120
+
 # admin_from controls who can run privileged commands (/dir, /shell, /restart, /upgrade, /commands addexec, /cron addexec).
 # admin_from 控制谁可以执行特权命令（/dir, /shell, /restart, /upgrade, /commands addexec, /cron addexec）。
 #
@@ -952,6 +962,7 @@ name = "my-backend"
 # interval_mins = 30             # Interval in minutes (default: 30) / 间隔分钟数（默认 30）
 # session_key = "telegram:123:123"  # Target session key (required) / 目标会话 key（必填）
 # only_when_idle = true          # Skip if session is busy (default: true) / 会话忙碌时跳过（默认 true）
+# When false, wait up to 5 seconds for a busy session. / 设为 false 时，忙会话最多等候 5 秒。
 # silent = true                  # Suppress "💓" notification (default: true) / 不发送心跳通知（默认 true）
 # timeout_mins = 30              # Max execution time (default: 30) / 最大执行时间（默认 30 分钟）
 # prompt = "check inbox and tasks"  # Explicit prompt; if empty, reads HEARTBEAT.md from work_dir
