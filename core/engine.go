@@ -4853,6 +4853,7 @@ func (e *Engine) handlePendingPermission(p Platform, msg *Message, content strin
 
 	var state *interactiveState
 	var pending *pendingPermission
+	pendingKey := iKey
 	backgroundFallback := false
 	requestID, questionValue, scopedQuestion := splitSyncQuestionCallback(content)
 	if scopedQuestion {
@@ -4888,8 +4889,10 @@ func (e *Engine) handlePendingPermission(p Platform, msg *Message, content strin
 		// turn of that session started from the web runs under its
 		// side-run key, even after the session became the active one.
 		// (For a non-active pick iKey already is that side-run key.)
-		if st, pd := e.lookupPending(iKey + webSideRunMarker + msg.TargetSessionID); st != nil && pd != nil {
+		key := iKey + webSideRunMarker + msg.TargetSessionID
+		if st, pd := e.lookupPending(key); st != nil && pd != nil {
 			state, pending = st, pd
+			pendingKey = key
 			goto found
 		}
 	}
@@ -4901,9 +4904,6 @@ func (e *Engine) handlePendingPermission(p Platform, msg *Message, content strin
 		// "key#web:sid", so a plain sessionKey that arrives with a platform
 		// permission button callback never matches them directly.
 		candidateKeys := e.sideRunInteractiveKeys(iKey)
-		// When several side runs of one session are alive, the first with a
-		// pending permission wins. Only one such run should be waiting at a
-		// time, which keeps the loop bounded and its result deterministic.
 		for _, key := range candidateKeys {
 			// A web side run's prompt is shown only in the web view of
 			// its own session (handled above via TargetSessionID). Plain
@@ -4912,10 +4912,25 @@ func (e *Engine) handlePendingPermission(p Platform, msg *Message, content strin
 			if strings.Contains(key, webSideRunMarker) && !msg.IsPermissionResponse && !isQuestion {
 				continue
 			}
-			state, pending = e.lookupPending(key)
-			if state != nil && pending != nil {
-				goto found
+			st, pd := e.lookupPending(key)
+			if st == nil || pd == nil {
+				continue
 			}
+			if !msg.IsPermissionResponse && !isQuestion && st.backgroundState() {
+				continue
+			}
+			if pending != nil {
+				if isQuestion {
+					e.dropStaleAskQuestionCallback(p, msg, content)
+				} else {
+					e.reply(p, msg.ReplyCtx, e.i18n.T(MsgBgMultiplePending))
+				}
+				return true
+			}
+			state, pending, pendingKey = st, pd, key
+		}
+		if pending != nil {
+			goto found
 		}
 
 		// Only legacy button clicks may cross lanes. Words such as "ok"
@@ -4961,7 +4976,7 @@ func (e *Engine) handlePendingPermission(p Platform, msg *Message, content strin
 	}
 found:
 	if !backgroundFallback && requestID == "" && (msg.IsPermissionResponse || isQuestion) {
-		if others := e.pendingPermissionStates(iKey, msg.SessionKey); len(others) > 0 {
+		if others := e.pendingPermissionStates(pendingKey, msg.SessionKey); len(others) > 0 {
 			if isQuestion {
 				e.dropStaleAskQuestionCallback(p, msg, content)
 			} else {
